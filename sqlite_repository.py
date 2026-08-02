@@ -28,13 +28,41 @@ CREATE TABLE IF NOT EXISTS transactions (
 
 
 class SQLiteRepository(DatabaseRepository):
-    """Correct implementation: reads/writes the `transactions` table."""
+    """
+    Correct implementation: reads/writes the `transactions` table.
+
+    Concurrency design
+    -------------------
+    PaymentRouter.execute_transaction() is NOT atomic on its own: it calls
+    repo.get_transaction() (the idempotency check), then — outside of any
+    database transaction — calls out to a payment gateway, and only
+    afterwards calls repo.record_transaction() to persist the outcome. If
+    two threads race with the same tx_id, both can pass the idempotency
+    check before either has written a row, resulting in a double charge.
+    Because payment_router.py is the fixed baseline under test, that
+    critical section cannot be closed there — it has to be closed here, in
+    the repository, using a lock keyed by tx_id:
+
+    - get_transaction() acquires the tx_id's lock before reading.
+      - If the record already exists with status SUCCESS, the caller
+        (PaymentRouter) will short-circuit to ALREADY_PROCESSED and never
+        call record_transaction() for this tx_id — so the lock is released
+        immediately, right here, before returning.
+      - Otherwise the lock is deliberately left HELD. The calling thread
+        goes on to hit the gateway and will call record_transaction() next,
+        which is the only other place that touches this lock.
+    - record_transaction() releases the tx_id's lock after writing.
+
+    A second thread calling get_transaction() with the same tx_id blocks
+    until the first thread's full cycle (check -> charge -> write) is
+    finished, so it always observes the freshly written SUCCESS row and
+    correctly short-circuits instead of double-charging.
+    """
 
     def __init__(self, db_path: str):
         self.db_path = db_path
-        # Guards the read-check-write sequence so concurrent callers with the
-        # same tx_id can't both slip past the idempotency check at once.
-        self._lock = threading.Lock()
+        self._locks_guard = threading.Lock()   # protects the dict below
+        self._tx_locks = {}                     # tx_id -> threading.Lock()
         self._init_schema()
 
     def _get_conn(self):
@@ -50,7 +78,18 @@ class SQLiteRepository(DatabaseRepository):
         finally:
             conn.close()
 
+    def _lock_for(self, tx_id: str) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._tx_locks.get(tx_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._tx_locks[tx_id] = lock
+            return lock
+
     def get_transaction(self, tx_id: str) -> dict:
+        lock = self._lock_for(tx_id)
+        lock.acquire()  # blocks here if another thread is mid-cycle for this tx_id
+
         conn = self._get_conn()
         try:
             cur = conn.execute(
@@ -59,17 +98,27 @@ class SQLiteRepository(DatabaseRepository):
                 (tx_id,),
             )
             row = cur.fetchone()
-            if row is None:
-                return None
-            return {
+        finally:
+            conn.close()
+
+        if row is None:
+            result = None
+        else:
+            result = {
                 "tx_id": row[0],
                 "amount": row[1],
                 "recipient": row[2],
                 "status": row[3],
                 "gateway": row[4],
             }
-        finally:
-            conn.close()
+
+        if result and result.get("status") == "SUCCESS":
+            # PaymentRouter will short-circuit to ALREADY_PROCESSED and
+            # never call record_transaction() for this tx_id, so release now.
+            lock.release()
+        # else: keep the lock held; record_transaction() releases it.
+
+        return result
 
     def record_transaction(self, tx_id: str, amount: float, recipient: str,
                             status: str, gateway: str):
@@ -90,6 +139,9 @@ class SQLiteRepository(DatabaseRepository):
             conn.commit()
         finally:
             conn.close()
+            lock = self._lock_for(tx_id)
+            if lock.locked():
+                lock.release()
 
 
 class BrokenSQLiteRepository(SQLiteRepository):
