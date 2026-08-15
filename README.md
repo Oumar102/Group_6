@@ -132,3 +132,6 @@ correctness of the *runtime implementation against a real dependency*
 (integration) are orthogonal properties; a full suite needs both, which is
 exactly what this repo's two-stage pipeline enforces before it will let
 code reach `main`.
+
+## Demo Review
+Pushed live for lecturer review on 2026-08-15.
